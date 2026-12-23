@@ -7,6 +7,15 @@ use Tevkert\QueuePrefork\Support\Identity;
 /** The per-worker fork's core paths: forking, statuses, no stub, decline, breaker, retire, shared-log. */
 class QueueTemplateTest extends QueueCase
 {
+    /** @var list<string> */
+    private array $appFiles = [];
+
+    protected function tearDown(): void
+    {
+        array_map('unlink', array_filter($this->appFiles, 'file_exists'));
+        parent::tearDown();
+    }
+
     public function test_a_worker_is_forked_from_the_template_and_the_stub_mirrors_it(): void
     {
         $stub = $this->stub('one', ['FIXTURE_MARK' => 'hello', 'FIXTURE_DRAIN' => '0.4']);
@@ -55,6 +64,44 @@ class QueueTemplateTest extends QueueCase
         $this->assertStringContainsString('worker stock pid='.$stub, $this->out('crowded'), 'the stub script needs a descriptor below 10: stock in place');
         $this->assertStringContainsString('stub script could not run', $this->err('crowded'));
         $this->assertSame(0, $this->workerPid('crowded'), 'its parked worker was never released');
+    }
+
+    public function test_a_stock_fallback_reaches_the_app_as_an_event_once_a_minute(): void
+    {
+        $this->stub('warm');
+
+        foreach (['first', 'second'] as $name) {
+            $stub = $this->stub($name, ['FIXTURE_ARTISAN' => '1', 'FIXTURE_LIFETIME' => '0.5'], waitForWorker: false, crowded: true);
+            $this->assertSame(['exit' => 0], $this->waitFor($stub, 8.0));
+            $this->assertStringContainsString('worker stock pid='.$stub, $this->out($name));
+        }
+
+        $this->assertStringContainsString('logged error: queue-prefork: UnitStock {"command":"queue:work","pid":', $this->out('first'));
+        $this->assertStringContainsString('"reason":"the stub script could not run (no descriptor below 10, or no /bin/sh)"}', $this->out('first'));
+        $this->assertStringNotContainsString('UnitStock', $this->out('second'), 'the same reason within a minute: no second event');
+
+        $stub = $this->stub('off', ['QUEUE_PREFORK' => '0', 'FIXTURE_ARTISAN' => '1', 'FIXTURE_LIFETIME' => '0.3'], waitForWorker: false);
+        $this->assertSame(['exit' => 0], $this->waitFor($stub, 5.0));
+        $this->assertStringNotContainsString('UnitStock', $this->out('off'), 'a deliberate off switch is not a fallback');
+    }
+
+    public function test_a_marker_hold_reaches_the_app_with_its_reason(): void
+    {
+        $this->stub('warm');
+        $marker = $this->runtime.'/'.basename((glob($this->runtime.'/*.sock') ?: [''])[0], '.sock').'.stock';
+        $reason = 'crash breaker: 3 workers exited before their first loop';
+        file_put_contents($marker, json_encode(['reason' => $reason, 'until' => time() + 60]));
+
+        $stub = $this->stub('held', ['FIXTURE_ARTISAN' => '1', 'FIXTURE_LIFETIME' => '0.3'], waitForWorker: false);
+        $this->assertSame(['exit' => 0], $this->waitFor($stub, 5.0));
+        $this->assertStringContainsString('worker stock pid='.$stub, $this->out('held'));
+        $this->assertStringContainsString("[queue-prefork] stock: held by the template ({$reason})", $this->err('held'));
+        $this->assertStringContainsString("logged error: queue-prefork: UnitStock {\"command\":\"queue:work\",\"pid\":{$stub},\"reason\":\"held by the template ({$reason})\"}", $this->out('held'), 'a template\'s hold is a failure');
+
+        file_put_contents($marker, json_encode(['reason' => $reason, 'until' => time() - 1]));
+        $stub = $this->stub('expired', ['FIXTURE_ARTISAN' => '1', 'FIXTURE_LIFETIME' => '0.3']);
+        $this->assertStringNotContainsString('UnitStock', $this->out('expired'), 'an expired marker holds nothing');
+        $this->assertStringContainsString('worker forked', $this->out('expired'));
     }
 
     public function test_when_the_stub_is_killed_the_template_kills_its_worker(): void
@@ -143,6 +190,62 @@ class QueueTemplateTest extends QueueCase
         posix_kill($first, SIGTERM);
         $this->assertSame(['exit' => 7], $this->waitFor($first, 5.0));
         $this->assertTrue($this->eventually(fn () => ! Identity::alive($old, null), 4.0), 'the drained old template exits');
+    }
+
+    public function test_after_an_in_place_deploy_the_next_stub_gets_a_worker_from_a_new_template(): void
+    {
+        $file = $this->appFile();
+        file_put_contents($file, '<?php');
+        touch($file, time() - 60); // past opcache's update protection, so the worker's include is cached
+        $first = $this->stub('old', ['FIXTURE_INCLUDE' => $file]);
+        $old = $this->templatePid();
+
+        touch($file); // an in-place deploy rewrote it
+        usleep(1_100_000); // the template checks at most once a second
+        $this->stub('new');
+        $new = (int) Identity::ppid($this->workerPid('new'));
+
+        $this->assertNotSame($old, $new, 'refused by the retiring template, the stub launched a successor');
+        $this->assertSame($new, $this->templatePid());
+        $this->assertStringContainsString('worker forked', $this->out('new'), 'forked, not stock');
+        $this->assertTrue(Identity::alive($old, Identity::startTime($old)), 'the old template keeps draining its worker');
+
+        usleep(1_100_000); // past the once-a-second check
+        $this->stub('later');
+        $this->assertSame($new, (int) Identity::ppid($this->workerPid('later')), 'nothing changed for the new template');
+
+        posix_kill($first, SIGTERM);
+        $this->assertSame(['exit' => 7], $this->waitFor($first, 5.0));
+        $this->assertTrue($this->eventually(fn () => ! Identity::alive($old, null), 4.0), 'the drained old template exits');
+    }
+
+    public function test_a_burst_after_an_in_place_deploy_gets_forked_workers_only(): void
+    {
+        $file = $this->appFile();
+        file_put_contents($file, '<?php');
+        touch($file, time() - 60);
+        $this->stub('old', ['FIXTURE_INCLUDE' => $file]);
+
+        touch($file);
+        usleep(1_100_000);
+
+        // As queue:restart has the process manager start them: at once, racing the retire.
+        $names = array_map(fn ($i) => "burst{$i}", range(1, 8));
+
+        foreach ($names as $name) {
+            $this->stub($name, waitForWorker: false);
+        }
+
+        foreach ($names as $name) {
+            $this->assertTrue($this->eventually(fn () => $this->workerPid($name) > 0, 12.0), "{$name} runs stock: ".$this->err($name));
+            $this->others[$this->workerPid($name)] = true;
+        }
+    }
+
+    /** A file of the fixture app: the template only watches the app's own files for an in-place deploy. */
+    private function appFile(): string
+    {
+        return $this->appFiles[] = dirname((string) realpath(self::ARTISAN)).'/app-code-'.bin2hex(random_bytes(3)).'.php';
     }
 
     public function test_a_retiring_template_unpublishes_only_under_the_launch_lock(): void

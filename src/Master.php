@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Redis;
 use Laravel\Horizon\Events\MasterSupervisorLooped;
 use Laravel\Horizon\MasterSupervisor;
 use Laravel\Horizon\SupervisorOptions;
+use Tevkert\QueuePrefork\Client\Breaker;
 use Tevkert\QueuePrefork\Client\Broker;
 use Tevkert\QueuePrefork\Client\Direct;
 use Tevkert\QueuePrefork\Client\ForkedProcess;
@@ -40,6 +41,9 @@ final class Master
     public ?Broker $broker = null;
 
     public bool $active = false;
+
+    /** Started for an app that runs its supervisors in this process: only then does workerProcess() fork. */
+    private bool $inline = false;
 
     /** Host mode: the template is this master's parent, not its child; when it's gone, the master ends too. */
     private bool $hosted = false;
@@ -76,8 +80,8 @@ final class Master
     /** @var array<string, ForkedProcess> supervisor name => current unit handle */
     private array $units = [];
 
-    /** @var array<string, list<float>> supervisor name => recent exits of its workers before their first loop */
-    private array $earlyWorkerExits = [];
+    /** @var array<string, Breaker> supervisor name => the crash breaker of its forked workers (inline) */
+    private array $breakers = [];
 
     public function __construct(private Application $app) {}
 
@@ -91,7 +95,7 @@ final class Master
         Runtime::preload();
         $inline ??= (bool) $this->app['config']->get('queue-prefork.horizon_inline', false);
 
-        if ($inline && ($off = $this->inlineOff()) !== null) {
+        if ($inline && ($off = Wiring::horizonOff($this->app)) !== null) {
             $this->reason = $off;
 
             return false;
@@ -102,6 +106,7 @@ final class Master
 
             if ($reasons === [] && $this->startTemplate()) {
                 $this->active = true;
+                $this->inline = $inline;
                 $this->mode = 'prefork';
                 Report::event('PreforkStarted', ['template' => $this->template['pid'] ?? null], 'info');
 
@@ -125,6 +130,8 @@ final class Master
         }
 
         $this->publishSnapshot(true);
+        // The snapshot expires after 30 s: keep it fresh, so queue-prefork:status keeps saying why this runs stock.
+        $this->app['events']->listen(MasterSupervisorLooped::class, fn () => $this->publishSnapshot());
         Report::event('PreforkUnavailable', ['reasons' => $reasons]);
 
         if ($warn !== null) {
@@ -132,21 +139,6 @@ final class Master
         }
 
         return false;
-    }
-
-    /**
-     * Why an inline start stays stock: Wiring checks the same switches before it binds the package's own
-     * command, which an app running its supervisors in the master replaces with its own.
-     */
-    private function inlineOff(): ?string
-    {
-        $off = Support\Switches::off(base_path(), 'horizon');
-
-        if ($off !== []) {
-            return implode('; ', $off);
-        }
-
-        return Settings::enabled($this->app, 'horizon') ? null : 'switched off ('.Settings::switchSource($this->app, 'horizon').')';
     }
 
     /** Called on every MasterSupervisorLooped (and so also while paused). */
@@ -196,12 +188,13 @@ final class Master
 
     /**
      * A worker forked by the template for a supervisor that runs in this process, or null for a stock one:
-     * when nothing forks, for a command line the template does not run, or once the supervisor's workers kept
-     * exiting before their first loop. A handle once forked stays forked when its worker restarts.
+     * when nothing forks, for a command line the template does not run, once the supervisor's workers kept
+     * exiting before their first loop, or once the template could not fork one of them. A handle once forked
+     * stays forked when its worker restarts.
      */
     public function workerProcess(SupervisorOptions $options): ?ForkedProcess
     {
-        if (! $this->canForkUnits() || isset($this->stockNames[$options->name])) {
+        if (! $this->inline || ! $this->canForkUnits() || isset($this->stockNames[$options->name])) {
             return null;
         }
 
@@ -219,6 +212,9 @@ final class Master
         $worker->onExit = function (ForkedProcess $process, int $status, bool $wasReady) use ($options): void {
             $this->workerExited($options->name, $process, $status, $wasReady);
         };
+        $worker->onSpawnFailed = function (ForkedProcess $process, string $reason) use ($options): void {
+            $this->workerSpawnFailed($options->name, $process, $reason);
+        };
 
         return $worker;
     }
@@ -232,25 +228,25 @@ final class Master
         return $worker->serverGone() || isset($this->stockNames[$supervisor]);
     }
 
-    /** The unit breaker of Link::workerExited(), kept here per supervisor, as no loop of its own runs it. */
+    /**
+     * A worker the template could not fork turns its supervisor stock: the pool replaces the handle with an
+     * exec'd worker instead of asking the template again on every restart. A lost template needs nothing here:
+     * every handle retires and nothing forks any more.
+     */
+    private function workerSpawnFailed(string $supervisor, ForkedProcess $process, string $reason): void
+    {
+        if ($process->serverGone() || isset($this->stockNames[$supervisor])) {
+            return;
+        }
+
+        $this->stockNames[$supervisor] = 'worker spawn failed: '.$reason;
+        Report::event('UnitStock', ['supervisor' => $supervisor, 'reason' => $this->stockNames[$supervisor]]);
+    }
+
+    /** The crash breaker a unit's loop runs (Link::workerExited()), kept here per supervisor, as no loop of its own runs it. */
     private function workerExited(string $supervisor, ForkedProcess $process, int $status, bool $wasReady): void
     {
-        if ($wasReady || $status === 0 || $process->parentSignalled || in_array($status, [137, 75, 72], true)) {
-            return;
-        }
-
-        $now = microtime(true);
-
-        if ($now - $process->spawnedAt > 120) {
-            return;
-        }
-
-        $window = (float) Runtime::config('breaker_window', 300);
-        $exits = array_values(array_filter($this->earlyWorkerExits[$supervisor] ?? [], fn (float $at) => $now - $at < $window));
-        $exits[] = $now;
-        $this->earlyWorkerExits[$supervisor] = $exits;
-
-        if (count($exits) >= (int) Runtime::config('breaker_exits', 5)) {
+        if (($this->breakers[$supervisor] ??= new Breaker)->trips($process, $status, $wasReady)) {
             $this->stockNames[$supervisor] = 'crash breaker';
             Report::event('BreakerTripped', ['scope' => 'supervisor', 'supervisor' => $supervisor, 'status' => $status]);
         }

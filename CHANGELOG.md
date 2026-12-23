@@ -2,9 +2,30 @@
 
 All notable changes to this project are documented here. The project uses [Semantic Versioning](https://semver.org/).
 
-## [1.1.2.1] - 2026-11-20
+## [1.5.0] - 2026-12-14
 
-- **Supervisors inside the master:** an app that runs Horizon's supervisors in the master process can have the template fork their workers directly (`horizon_inline`, `Master::start()`, `ForksWorkersFromTemplate`). The template's worker handling is shared with the fork servers (`WorkerSet`), and the template TERMs the workers it forked when its master is gone.
+- **Stock `queue:work` workers reach the app:** a `queue:work` worker that fell back to stock only wrote a line to stderr, which usually ends up in a process manager log nobody reads. A worker held stock by its template, for example by the crash breaker, wrote nothing for the whole 15 minutes. Once it boots, such a worker now sends the same `queue-prefork.UnitStock` event as Horizon and writes it to the app's log, with the reason. It goes out at most once a minute per reason, and as a warning when the app logs to stdout/stderr without FFI. Off switches, `--once` and `--stop-when-empty` send nothing. Contributed by Serbin Yaroslav (#16).
+- **Doctor catches a too-small opcache:** when `QUEUE_PREFORK_OPCACHE_MB` is no larger than `QUEUE_PREFORK_INTERNED_MB`, PHP stops every template at startup and all workers run stock. `queue-prefork:doctor` now reports Horizon and `queue:work` as stock in that case, names the setting to raise, and exits 1. Contributed by Serbin Yaroslav (#17).
+
+## [1.4.1] - 2026-12-08
+
+- **Fresh templates after an in-place deploy:** opcache doesn't share a file newer than the process it runs in, and a forked worker counts as started when its `queue:work` template did. After an in-place deploy (files updated in the same directory, as `git pull` and `composer install` do), every file newer than the running template was compiled into each worker's own memory until the template retired. After an update to a laravel/framework release newer than the template, 8 workers used 330 MB instead of 180 MB. A template now retires when the app's files changed, and new workers fork from a fresh one. Zero-downtime deploys and Horizon weren't affected. A worker started while its template retires, for example during `queue-prefork:retire`, now reaches the new template instead of running stock. Contributed by Serbin Yaroslav (#15).
+
+## [1.4.0] - 2026-12-06
+
+- **Opcache advice in status:** when a template's opcache runs out of memory or script slots, forked workers compile the rest of the app into their own memory, and nothing said so. `queue-prefork:status` now warns when less than a tenth of either is left, names the setting to raise (`QUEUE_PREFORK_OPCACHE_MB` or `QUEUE_PREFORK_MAX_FILES`) and a value, and adds the advice to `--json` as `opcache_advice`. The exit code is unchanged. Contributed by Serbin Yaroslav (#14).
+- **Tests:** unit tests for Preflight and Settings. Contributed by Serbin Yaroslav (#13).
+
+## [1.3.0] - 2026-12-05
+
+- **Status catches every worker that runs stock:** `queue-prefork:status` exits 1 while anything runs stock, so it can serve as a monitoring check. It missed two cases: a `queue:work` worker that fell back to stock on its own (its template refused it or was retiring, or a Blackfire profile was being taken), and a Horizon that ran stock from the start, whose status line disappeared after 30 seconds. Status now marks each worker as `forked` or `stock` by its parent process, warns about the stock ones with their pids, and exits 1 for them (Linux). A stock Horizon keeps its status line with the reason. **A check that was green may start alerting:** every worker running stock now counts, also when prefork is switched off on purpose for Horizon or `queue:work`. With supervisors inside the master, workers finishing their last job after `horizon:terminate` show as stock for that short time. Contributed by Serbin Yaroslav (#11).
+- **Control socket in spawned templates:** when the master spawns its template (macOS, or Linux when the master can't be handed off), every fork server, supervisor loop and worker kept a copy of the master's control socket for its whole life. Nothing read from it, but the template now closes it (with FFI) (#12).
+- **Development:** PHPStan (level 5) and Pint run in CI; `composer analyse`, `composer lint` and `composer format` run them locally. Contributed by Serbin Yaroslav (#9, #10).
+
+## [1.2.0] - 2026-11-20
+
+- **Supervisors inside the master:** some apps run their Horizon supervisors in the master process instead of one process each, which saves a process, and its Redis connections, per supervisor. Such an app had to run stock. With `QUEUE_PREFORK_HORIZON_INLINE=true`, a call to `Master::start()` in the app's own `horizon` command and the `ForksWorkersFromTemplate` trait on its process pool, the template forks those supervisors' workers directly. Every failure falls back to stock workers, as elsewhere. Apps that don't opt in run exactly as before. Contributed by Volodymyr Shandak (#7, #8).
+- **Paused workers after a restart:** a Horizon worker paused before its first loop, then continued, came back paused after its next restart (for example after `maxJobs` or `maxTime`) and took no jobs until the next pause and continue. It now restarts in the latest state.
 
 ## [1.1.2] - 2026-11-20
 
@@ -57,6 +78,10 @@ First release: Laravel queue workers run as forks of a template process that sha
 - **Commands:** `queue-prefork:doctor`, `queue-prefork:status`, `queue-prefork:switch` and `queue-prefork:retire`.
 - Developed as `horizon-prefork` before the first release, which only covered Horizon.
 
+[1.4.1]: https://github.com/tevkert/queue-prefork/compare/v1.4.0...v1.4.1
+[1.4.0]: https://github.com/tevkert/queue-prefork/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/tevkert/queue-prefork/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/tevkert/queue-prefork/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/tevkert/queue-prefork/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/tevkert/queue-prefork/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/tevkert/queue-prefork/compare/v1.0.5...v1.1.0

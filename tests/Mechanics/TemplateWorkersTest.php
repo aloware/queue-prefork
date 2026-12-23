@@ -3,6 +3,7 @@
 namespace Tevkert\QueuePrefork\Tests\Mechanics;
 
 use PHPUnit\Framework\TestCase;
+use Tevkert\QueuePrefork\Support\Identity;
 
 /**
  * A master that runs its supervisors in its own process asks the template for each worker directly
@@ -46,6 +47,12 @@ class TemplateWorkersTest extends TestCase
         $this->assertSame('from-master', $worker['env'], 'the worker gets the requester\'s environment');
         $this->assertTrue($worker['opcache'], 'the worker shares the template\'s opcache');
         $this->assertTrue($worker['stdin_ok']);
+
+        // The template closes its channel on fd 3 through FFI; without FFI the fd stays open, unused.
+        if (PHP_OS_FAMILY === 'Linux' && extension_loaded('ffi')) {
+            $this->assertNotEmpty($this->t->templateSockets());
+            $this->assertSame([], array_intersect($worker['sockets'], $this->t->templateSockets()), 'no socket of the template, its channel to the master included, reaches the worker');
+        }
     }
 
     public function test_the_template_relays_a_signal_to_its_worker(): void
@@ -82,24 +89,23 @@ class TemplateWorkersTest extends TestCase
         $spawned = $this->t->await('spawned', 10, 'w4');
         $this->t->channel->send(['t' => 'admit', 'id' => 'w4', 'paused' => false]);
         $this->assertNotNull($this->t->await('ready', 10, 'w4'));
+        $this->assertTrue(self::running($spawned['pid'], $spawned['start']), 'the worker runs while its master does');
 
         posix_kill($masterPid, SIGKILL);
         proc_close($master);
 
         $deadline = microtime(true) + 15;
 
-        while (microtime(true) < $deadline && self::running($spawned['pid'])) {
+        while (microtime(true) < $deadline && self::running($spawned['pid'], $spawned['start'])) {
             usleep(100000);
         }
 
-        $this->assertFalse(self::running($spawned['pid']), 'the worker got TERM instead of outliving the template');
+        $this->assertFalse(self::running($spawned['pid'], $spawned['start']), 'the worker got TERM instead of outliving the template');
     }
 
     /** Running, not a zombie: an orphan waits to be reaped by whatever PID 1 is. */
-    private static function running(int $pid): bool
+    private static function running(int $pid, ?string $start): bool
     {
-        $stat = @file_get_contents("/proc/{$pid}/stat");
-
-        return $stat !== false && preg_match('/\) ([A-Z]) /', $stat, $m) === 1 && $m[1] !== 'Z';
+        return Identity::alive($pid, $start);
     }
 }
