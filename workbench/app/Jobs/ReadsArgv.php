@@ -43,6 +43,7 @@ class ReadsArgv implements ShouldQueue
             'admin_provider' => app()->providerIsLoaded(\App\Providers\Filament\AdminPanelProvider::class),
             'opcache_enabled' => is_array($opcache) ? (bool) ($opcache['opcache_enabled'] ?? false) : false,
             'queue_prefork_env' => getenv('QUEUE_PREFORK'),
+            'worker_env' => getenv('WORKBENCH_WORKER'),
         ]);
     }
 }

@@ -138,7 +138,8 @@ class ForkedProcess extends Process
             'role' => $this->role,
             'cmd' => $this->line,
             'cwd' => $this->directory,
-            'env' => getenv(),
+            // As in Symfony's start(): these variables over the requester's, and false removes one.
+            'env' => array_filter($env + getenv(), fn ($value) => $value !== false),
             'prepend' => Runtime::$prepend ?? (string) ini_get('auto_prepend_file'),
         ]);
 

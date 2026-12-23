@@ -121,7 +121,8 @@ final class Preflight
                 continue;
             }
 
-            $entry = str_starts_with($m[2], '/') ? $m[2] : $app->basePath($m[2]);
+            $script = trim($m[2], '\'"'); // an app may quote the path
+            $entry = str_starts_with($script, '/') ? $script : $app->basePath($script);
 
             if (! is_file($entry)) {
                 $reasons[] = "{$kind} entry script {$entry} not found";

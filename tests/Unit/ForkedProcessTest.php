@@ -56,6 +56,27 @@ class ForkedProcessTest extends TestCase
         $this->assertSame(0, $worker->getExitCode());
     }
 
+    public function test_start_adds_its_environment_to_the_requesters(): void
+    {
+        foreach (['INHERITED', 'OVERRIDDEN', 'REMOVED'] as $name) {
+            putenv("QP_TEST_{$name}=requester");
+        }
+
+        try {
+            $this->worker()->start(null, ['QP_TEST_EXTRA' => 'worker', 'QP_TEST_OVERRIDDEN' => 'worker', 'QP_TEST_REMOVED' => false]);
+            $env = $this->expect('spawn')['env'];
+        } finally {
+            foreach (['INHERITED', 'OVERRIDDEN', 'REMOVED'] as $name) {
+                putenv("QP_TEST_{$name}");
+            }
+        }
+
+        $this->assertSame('worker', $env['QP_TEST_EXTRA']);
+        $this->assertSame('worker', $env['QP_TEST_OVERRIDDEN']);
+        $this->assertSame('requester', $env['QP_TEST_INHERITED']);
+        $this->assertArrayNotHasKey('QP_TEST_REMOVED', $env);
+    }
+
     public function test_a_cancelled_spawn_starts_again(): void
     {
         $worker = $this->worker();
