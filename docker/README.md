@@ -83,6 +83,7 @@ HP_INTEGRATION=1 vendor/bin/phpunit --testsuite Integration    # Horizon's tests
 HORIZON_HOST=false docker compose -f docker/compose.yml up -d --force-recreate app-prefork   # the master spawns its template (fallback mode)
 HP_INTEGRATION=1 vendor/bin/phpunit tests/Integration/HorizonPreforkTest.php tests/Integration/LifecycleParityTest.php
 docker compose -f docker/compose.yml up -d --force-recreate app-prefork                     # back to host mode
+HP_INTEGRATION=1 vendor/bin/phpunit tests/Integration/OwnCommandTest.php   # a command that starts its own workers; stops Horizon meanwhile
 HORIZON_INLINE=true docker compose -f docker/compose.yml up -d --force-recreate app-stock app-prefork  # supervisors inside the master
 HP_INTEGRATION=1 vendor/bin/phpunit tests/Integration/HorizonInlineTest.php tests/Integration/HorizonInlineParityTest.php  # skip unless the stacks run inline
 docker compose -f docker/compose.yml up -d --force-recreate app-stock app-prefork           # back to a process per supervisor

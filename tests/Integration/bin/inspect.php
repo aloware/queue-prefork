@@ -27,6 +27,7 @@ foreach (glob('/proc/[0-9]*') ?: [] as $dir) {
         str_contains($cmd, 'horizon:supervisor') => 'supervisor',
         str_contains($cmd, 'horizon:work') => 'worker',
         (bool) preg_match('#artisan(-horizon)? horizon$#', $cmd) => 'master',
+        (bool) preg_match('#^\S*php artisan workers:run#', $cmd) => 'command',
         default => null,
     };
 

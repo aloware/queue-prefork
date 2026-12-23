@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Redis;
 use Laravel\Horizon\Events\MasterSupervisorLooped;
 use Laravel\Horizon\MasterSupervisor;
 use Laravel\Horizon\SupervisorOptions;
+use Symfony\Component\Process\Process;
 use Tevkert\QueuePrefork\Client\Breaker;
 use Tevkert\QueuePrefork\Client\Broker;
 use Tevkert\QueuePrefork\Client\Direct;
@@ -42,7 +43,7 @@ final class Master
 
     public bool $active = false;
 
-    /** Started for an app that runs its supervisors in this process: only then does workerProcess() fork. */
+    /** Started for a process that asks for its workers itself: only then do worker() and workerProcess() fork. */
     private bool $inline = false;
 
     /** Host mode: the template is this master's parent, not its child; when it's gone, the master ends too. */
@@ -86,9 +87,24 @@ final class Master
     public function __construct(private Application $app) {}
 
     /**
-     * @param  bool|null  $inline  the app runs its supervisors in this process and asks for their workers through
-     *                             workerProcess(), so its own AddSupervisor binding is expected, not a conflict;
-     *                             null reads queue-prefork.horizon_inline, which the doctor reads too
+     * This process's master, bound on first use. The package binds it itself only for `artisan horizon`; a
+     * command of the app's own that starts workers (see worker()) gets it here.
+     */
+    public static function of(Application $app): self
+    {
+        if (! $app->bound(self::class)) {
+            Settings::mergeDefaults($app);
+            $app->singleton(self::class);
+        }
+
+        return $app->make(self::class);
+    }
+
+    /**
+     * @param  bool|null  $inline  this process asks for its workers itself, through workerProcess() (the app's
+     *                             supervisors run in the master) or worker() (a command of its own), so the app's
+     *                             AddSupervisor binding is expected, not a conflict; null reads
+     *                             queue-prefork.horizon_inline, which the doctor reads too
      */
     public function start(?callable $warn = null, ?bool $inline = null): bool
     {
@@ -141,7 +157,10 @@ final class Master
         return false;
     }
 
-    /** Called on every MasterSupervisorLooped (and so also while paused). */
+    /**
+     * Called on every MasterSupervisorLooped (and so also while paused). A command of the app's own, where no
+     * Horizon master loops, calls it from its own loop.
+     */
     public function tick(): void
     {
         if (! $this->active) {
@@ -194,38 +213,49 @@ final class Master
      */
     public function workerProcess(SupervisorOptions $options): ?ForkedProcess
     {
-        if (! $this->inline || ! $this->canForkUnits() || isset($this->stockNames[$options->name])) {
+        return $this->worker($options->name, $options->toWorkerCommand(), $options->directory);
+    }
+
+    /**
+     * A `horizon:work` worker for a process that starts its workers itself, forked by the template, or null for
+     * a stock one, in the same cases as workerProcess(). start() takes the worker's extra environment.
+     *
+     * @param  string  $group  the workers that turn stock together (for Horizon, a supervisor's name)
+     * @param  string  $commandLine  as it would be exec'd: `exec php artisan horizon:work redis …`
+     */
+    public function worker(string $group, string $commandLine, ?string $directory = null): ?ForkedProcess
+    {
+        if (! $this->inline || ! $this->canForkUnits() || isset($this->stockNames[$group])) {
             return null;
         }
-
-        $line = $options->toWorkerCommand();
 
         try {
-            CommandLine::parse($line, ['horizon:work']);
+            CommandLine::parse($commandLine, ['horizon:work']);
         } catch (Throwable $e) {
-            $this->stockNames[$options->name] = $e->getMessage();
+            $this->stockNames[$group] = $e->getMessage();
 
             return null;
         }
 
-        $worker = new ForkedProcess($this->broker, 'worker', $line, $options->directory ?? base_path(), ! config('horizon.fast_termination'));
-        $worker->onExit = function (ForkedProcess $process, int $status, bool $wasReady) use ($options): void {
-            $this->workerExited($options->name, $process, $status, $wasReady);
+        $worker = new ForkedProcess($this->broker, 'worker', $commandLine, $directory ?? base_path(), ! config('horizon.fast_termination'));
+        $worker->onExit = function (ForkedProcess $process, int $status, bool $wasReady) use ($group): void {
+            $this->workerExited($group, $process, $status, $wasReady);
         };
-        $worker->onSpawnFailed = function (ForkedProcess $process, string $reason) use ($options): void {
-            $this->workerSpawnFailed($options->name, $process, $reason);
+        $worker->onSpawnFailed = function (ForkedProcess $process, string $reason) use ($group): void {
+            $this->workerSpawnFailed($group, $process, $reason);
         };
 
         return $worker;
     }
 
     /**
-     * Whether a stopped forked worker of $supervisor needs a new handle: Horizon restarts a worker on the
-     * handle it has, which still forks through a template that is gone, or for a supervisor now stock.
+     * Whether a stopped forked worker of $supervisor (for worker(), its $group) needs a new handle: Horizon
+     * restarts a worker on the handle it has, which still forks through a template that is gone, or for a
+     * supervisor now stock. A stock worker never does.
      */
-    public function retires(ForkedProcess $worker, string $supervisor): bool
+    public function retires(Process $worker, string $supervisor): bool
     {
-        return $worker->serverGone() || isset($this->stockNames[$supervisor]);
+        return $worker instanceof ForkedProcess && ($worker->serverGone() || isset($this->stockNames[$supervisor]));
     }
 
     /**

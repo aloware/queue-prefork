@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The project uses [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- **A command of your own that starts workers:** an app that starts `horizon:work` workers from its own long-running command, with no Horizon master in that process, can have the template fork them: `Master::of($app)` gives the command the master, `Master::worker($group, $commandLine, $directory)` a forked worker, or null for a stock one. See "A command of your own that starts workers" in the README.
+- **A worker's own environment:** variables given to a forked process's `start($callback, $env)` now reach it, as with Symfony's `Process`. They were dropped.
+- **Quoted entry script:** an app that quotes the script's path in Horizon's command strings (`exec @php '/path/to/artisan' horizon:work`) ran stock, as preflight looked for a file with the quotes in its name.
+
 ## [1.5.0] - 2026-12-14
 
 - **Stock `queue:work` workers reach the app:** a `queue:work` worker that fell back to stock only wrote a line to stderr, which usually ends up in a process manager log nobody reads. A worker held stock by its template, for example by the crash breaker, wrote nothing for the whole 15 minutes. Once it boots, such a worker now sends the same `queue-prefork.UnitStock` event as Horizon and writes it to the app's log, with the reason. It goes out at most once a minute per reason, and as a warning when the app logs to stdout/stderr without FFI. Off switches, `--once` and `--stop-when-empty` send nothing. Contributed by Serbin Yaroslav (#16).

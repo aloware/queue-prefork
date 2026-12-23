@@ -162,6 +162,27 @@ Some apps run Horizon's supervisors inside the master instead of one process eac
 - **Give each in-process supervisor a process pool that uses `Tevkert\QueuePrefork\Horizon\ForksWorkersFromTemplate`,** and only when `start()` returned true; otherwise use Horizon's own `ProcessPool`. A Horizon that changed what the trait relies on then fails the check and never loads it. Its workers are forked while the master runs this way and exec'd as stock otherwise. A worker the template cannot fork turns its supervisor stock (a `UnitStock` event). A stopped worker whose template is gone, or whose supervisor turned stock, gets a new handle, forked again or stock, instead of being restarted on the old one.
 - **Don't run `horizon:purge` in this mode.** It looks for workers among the children of supervisor processes, and these workers are the template's children.
 
+### A command of your own that starts workers
+
+Some apps start `horizon:work` workers from a long-running command of their own, with no Horizon master in that process: a node that runs its share of workers from a plan made elsewhere, for example. The template can fork those workers too.
+
+```php
+$master = Tevkert\QueuePrefork\Master::of(app());
+$master->start(fn (string $line) => $this->warn($line), inline: true); // once, before the first worker
+
+$worker = $master->worker('emails', 'exec php artisan horizon:work redis --name=default --supervisor=emails --queue=emails')
+    ?? $this->stockWorker(); // null: start it as you do today
+$worker->start(null, ['NODE_SLOT' => '3']);
+```
+
+- **`start()` returns false and changes nothing** when the package is switched off or a check fails; `worker()` then always returns null.
+- **`worker($group, $commandLine, $directory)`** takes the line you would exec and returns a Symfony `Process`. Variables given to its `start()` are added to your command's environment. Workers of one `$group` that keep exiting before their first loop, or that the template cannot fork, turn that group stock.
+- **Call `$master->tick()` from your loop,** about once a second. Nothing else does it without a Horizon master.
+- **Before starting a stopped worker again,** ask `$master->retires($worker, $group)`. When it returns true, the template is gone or the group turned stock: get a new worker instead.
+- **Run one per app and host, not next to `artisan horizon`:** both would report to `queue-prefork:status` under the same name. As for Horizon, not as PID 1.
+
+The template is a child of your command, and ends with its workers when your command is gone. If the template itself dies, its workers keep running, and `tick()` starts a new one about 10 seconds later.
+
 ### Fork safety
 
 Before forking, a template audits itself: sockets, epoll, eventfd or extra threads that extensions open at startup mean stock workers. ddtrace, Elastic APM and gRPC with fork support (`grpc.enable_fork_support=1`, which rebuilds its threads and poller in each fork) are allowed; workers run stock with New Relic, gRPC without fork support, datadog-profiling and Blackfire.

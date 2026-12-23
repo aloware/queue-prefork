@@ -149,6 +149,11 @@ class PreflightTest extends TestCase
         WorkerCommandString::$command = "exec @php {$this->base}/bin/horizon horizon:work";
         $this->assertSame([], $this->withoutHostReasons(Preflight::check($this->app(), probes: false)));
 
+        // Quoted, as for any shell line.
+        SupervisorCommandString::$command = 'exec @php "bin/horizon" horizon:supervisor';
+        WorkerCommandString::$command = "exec @php '{$this->base}/bin/horizon' horizon:work";
+        $this->assertSame([], $this->withoutHostReasons(Preflight::check($this->app(), probes: false)));
+
         WorkerCommandString::$command = "exec @php {$this->base}/missing horizon:work";
         $this->assertSame(
             ["worker entry script {$this->base}/missing not found"],
