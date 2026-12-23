@@ -158,8 +158,8 @@ Each `queue:work` process hands itself to a shared template before Laravel boots
 Some apps run Horizon's supervisors inside the master instead of one process each. Their workers can still be forked: the template forks each worker itself, on the master's request, with no fork server in between.
 
 - **Turn it on** with `QUEUE_PREFORK_HORIZON_INLINE=true` (config `horizon_inline`), which the doctor reads too.
-- **In the app's own `horizon` command,** call `app(Tevkert\QueuePrefork\Master::class)->start()` before the provisioning plan deploys, when the container has that class bound (the package binds it only for `artisan horizon`). It returns false and changes nothing when the package is switched off or a check fails.
-- **Give each in-process supervisor a process pool that uses `Tevkert\QueuePrefork\Horizon\ForksWorkersFromTemplate`.** Its workers are forked while the master runs this way and exec'd as stock otherwise. A stopped worker whose template is gone, or whose supervisor the crash breaker turned stock, gets a new handle, forked again or stock, instead of being restarted on the old one.
+- **In the app's own `horizon` command,** call `app(Tevkert\QueuePrefork\Master::class)->start()` before the provisioning plan deploys, when the container has that class bound (the package binds it only for `artisan horizon`). It returns false and changes nothing when the package is switched off or a check fails. In this mode the package leaves the `horizon` command to the app.
+- **Give each in-process supervisor a process pool that uses `Tevkert\QueuePrefork\Horizon\ForksWorkersFromTemplate`,** and only when `start()` returned true; otherwise use Horizon's own `ProcessPool`. A Horizon that changed what the trait relies on then fails the check and never loads it. Its workers are forked while the master runs this way and exec'd as stock otherwise. A worker the template cannot fork turns its supervisor stock (a `UnitStock` event). A stopped worker whose template is gone, or whose supervisor turned stock, gets a new handle, forked again or stock, instead of being restarted on the old one.
 - **Don't run `horizon:purge` in this mode.** It looks for workers among the children of supervisor processes, and these workers are the template's children.
 
 ### Fork safety
@@ -168,23 +168,25 @@ Before forking, a template audits itself: sockets, epoll, eventfd or extra threa
 
 ### Deploys
 
-A worker started after a deploy sees the new code, as a fresh stock process would. Deploy as usual and finish with `queue:restart` or `horizon:terminate`, which also covers upgrading this package. With zero-downtime deploys, each release gets its own template, and the old one exits a minute after its last worker.
+A worker started after a deploy sees the new code, as a fresh stock process would. Deploy as usual and finish with `queue:restart` or `horizon:terminate`, which also covers upgrading this package. With zero-downtime deploys, each release gets its own template, and the old one exits a minute after its last worker. With in-place deploys, which update the files in the same directory, a `queue:work` template notices the changed files when `queue:restart` starts new workers, and retires. The new workers fork from a fresh template and share the changed code, instead of each compiling it into its own memory: opcache doesn't share a file newer than the process it runs in.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `queue-prefork:doctor [--json]` | How Horizon and `queue:work` would run on this host, and why: platform, PHP functions, FFI (with the install line for your platform), Horizon version and bindings, entry scripts, extensions. Warns about a low `kernel.pid_max` and APCu. Exits 1 if a check fails. |
-| `queue-prefork:status [--json]` | The mode (`prefork`, `degraded` or `stock`, with the reason), the templates, and every worker process with its RSS, PSS and private memory (Linux). Exits 1 while anything runs stock, so it works as a monitoring check. |
+| `queue-prefork:status [--json]` | The mode (`prefork`, `degraded` or `stock`, with the reason), the templates, and every worker process with its mode (forked or stock), RSS, PSS and private memory (Linux). Warns when a template's opcache is nearly full, with the setting to raise. Exits 1 while anything runs stock, a single worker included, so it works as a monitoring check. |
 | `queue-prefork:switch [enable\|disable\|clear\|show] [--mode=queue-work\|horizon] [--all]` | The runtime override of the switches ([see Install](#install)), applied at the next worker or Horizon start; `--all` covers every host. `show` prints each mode's state and where it comes from. |
 | `queue-prefork:retire [--all]` | New `queue:work` workers start from a fresh template; the old one drains. `--all` covers every release of this user. |
 
 Run them as the workers' user: `queue:work` templates live in that user's runtime directory (`$XDG_RUNTIME_DIR/qp-<uid>` or `/tmp/qp-<uid>`).
 
-**Events (Horizon)** are string events `queue-prefork.<Name>` with one array argument: `PreforkStarted`, `PreforkUnavailable`, `UnitStock`, `UnitEnded`, `BreakerTripped`, `TemplateCrashed`, `TemplateHung`, `TemplateGone`, `TemplateLog`, `StatusUnknown`, `LoopKilled` and `SignalMisdirected`. To alert on fallbacks:
+**Events** are string events `queue-prefork.<Name>` with one array argument, each also written to the app's log: `PreforkStarted`, `PreforkUnavailable`, `UnitStock`, `UnitEnded`, `BreakerTripped`, `TemplateCrashed`, `TemplateHung`, `TemplateGone`, `TemplateLog`, `StatusUnknown`, `LoopKilled` and `SignalMisdirected` come from Horizon. A `queue:work` worker that falls back to stock sends `UnitStock` too, with `command`, `pid` and `reason`, once it booted: when its template failed, refused or is held stock (the crash breaker), and at `warning` when the app logs to stdout/stderr without FFI. Not for an off switch, `--once` or `--stop-when-empty`.
+
+A worker's `UnitStock` is rate-limited to once a minute per reason for the workers' user, so it tells you that workers fell back, not how many: count them with `php artisan queue-prefork:status --json | jq .stock_workers`. The log entry already reaches a log-based error tracker; to route fallbacks elsewhere:
 
 ```php
-Event::listen('queue-prefork.UnitStock', fn (array $context) => report(new RuntimeException(json_encode($context))));
+Event::listen('queue-prefork.UnitStock', fn (array $context) => Log::channel('slack')->warning('queue-prefork: workers run stock', $context));
 ```
 
 ## FAQ
@@ -218,7 +220,7 @@ For a quick off on one host, without a re-cache, use `queue-prefork:switch disab
 | Variable | Default | Meaning |
 |---|---|---|
 | `QUEUE_PREFORK_OPCACHE_MB` | 192 | MB of shared opcache per template, counted once. Raise it if opcache fills up. |
-| `QUEUE_PREFORK_INTERNED_MB` | 32 | MB for interned strings. Package-heavy apps fill PHP's default 8 MB. |
+| `QUEUE_PREFORK_INTERNED_MB` | 32 | MB for interned strings. Package-heavy apps fill PHP's default 8 MB. It comes out of `QUEUE_PREFORK_OPCACHE_MB`, so keep that larger: at or below it, the template can't start and workers run stock. |
 | `QUEUE_PREFORK_MAX_FILES` | 20000 | The most scripts opcache can hold. |
 | `QUEUE_PREFORK_ALLOW_DESCRIPTORS` | empty | Comma-separated `fnmatch` patterns (or an array) for descriptors a template may hold at startup, e.g. `socket*`. Only for extensions you know are fork-safe. |
 | `QUEUE_PREFORK_THREAD_AUDIT` | `true` | On Linux, refuse a template that has extra threads at startup. |
@@ -298,7 +300,7 @@ No job failed, and every run's last hour was within a point of its median. Prefo
 
 **Memory didn't drop?**
 - **Compare PSS, not RSS:** `top` and `ps` count shared memory once per process.
-- **Check opcache isn't full.** If it is, raise the opcache size and interned strings buffer.
+- **Check opcache isn't full.** `queue-prefork:status` warns when less than a tenth of a template's opcache memory or script slots is left, and names the setting to raise and a value. Once it's full, workers compile the rest of the app into their own memory.
 - **Check your workers share a template.** `queue-prefork:status` lists the templates and their workers; under systemd, each service gets its own.
 - **Let fresh files age.** opcache doesn't cache a file modified less than 2 seconds before it's loaded, so finish `view:cache` and the other cache steps before your workers restart.
 
@@ -306,7 +308,9 @@ No job failed, and every run's last hour was within a point of its median. Prefo
 
 ```bash
 composer install
+composer lint                 # code style (Pint, pint.json); `composer format` fixes it
 composer test                 # unit and fork-mechanics suites: Linux or macOS, no services needed
+composer analyse              # PHPStan, level 5 (phpstan.neon.dist); known findings are in phpstan-baseline.neon
 ```
 
 The integration suites run real `queue:work` and Horizon, stock and prefork side by side, in the Docker environment in [docker/README.md](docker/README.md):
